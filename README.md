@@ -34,7 +34,21 @@ A small pill at the top of the screen shows whether Oha is preparing, reading or
 - macOS 15 or later
 - A recent Xcode to build (built and tested with Xcode 26.3, Swift 6.2)
 
-## Build and run
+## Install
+
+With [Homebrew](https://brew.sh):
+
+```bash
+brew install prasanth263/tap/oha
+```
+
+```bash
+oha
+```
+
+Homebrew builds Oha from source, which takes a couple of minutes and needs Xcode.
+
+Or build it yourself:
 
 ```bash
 git clone https://github.com/prasanth263/oha.git
@@ -53,7 +67,7 @@ On first launch:
 1. macOS asks for **Accessibility** access. Oha needs it to notice the right Command key and to read your selected text. Turn it on in System Settings → Privacy & Security → Accessibility.
 2. Oha downloads the Kokoro model from Hugging Face (about 770 MB on disk, stored in `~/.cache/fluidaudio`). This happens once; after that Oha works offline.
 
-> **Note:** `build.sh` signs the app locally without a developer certificate, so macOS forgets the Accessibility permission each time you rebuild. Remove Oha from the Accessibility list and add it again after a rebuild.
+> **Note:** Oha is signed locally without a developer certificate, so macOS forgets the Accessibility permission each time you rebuild or upgrade. Remove Oha from the Accessibility list and add it again afterwards.
 
 ## How it stays light
 
