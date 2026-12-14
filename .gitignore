@@ -1,0 +1,5 @@
+.build/
+*.app
+.DS_Store
+# logo explorations; the chosen logo is assets/logo.svg
+assets/logo/
