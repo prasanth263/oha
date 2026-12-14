@@ -22,14 +22,14 @@ enum TextPrep {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// First sentence alone (fast start), then sentences packed up to `limit` characters.
+    /// A short opening piece (fast start), then sentences packed up to `limit` characters.
     static func pieces(_ text: String, limit: Int = 350) -> [String] {
         var sentences: [String] = []
         text.enumerateSubstrings(in: text.startIndex..., options: .bySentences) { sub, _, _, _ in
             if let t = sub?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { sentences.append(t) }
         }
-        guard sentences.count > 1 else { return text.isEmpty ? [] : [text] }
-        var out = [sentences[0]]
+        guard let first = sentences.first else { return text.isEmpty ? [] : [text] }
+        var out = openingPieces(first)
         var current = ""
         for s in sentences.dropFirst() {
             if !current.isEmpty && current.count + s.count + 1 > limit {
@@ -41,5 +41,16 @@ enum TextPrep {
         }
         if !current.isEmpty { out.append(current) }
         return out
+    }
+
+    /// A long first sentence is cut at its first clause break, so the opening
+    /// piece is only a few words and sound starts almost at once.
+    private static func openingPieces(_ sentence: String, minHead: Int = 24, maxWhole: Int = 90) -> [String] {
+        guard sentence.count > maxWhole else { return [sentence] }
+        let chars = Array(sentence)
+        for i in minHead..<(chars.count - minHead) where ",;:—".contains(chars[i]) && chars[i + 1] == " " {
+            return [String(chars[...i]), String(chars[(i + 2)...])]
+        }
+        return [sentence]
     }
 }

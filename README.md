@@ -61,16 +61,16 @@ On first launch:
 - **Sentence streaming.** The first sentence is spoken while the rest is generated, so a long selection starts as quickly as a short one.
 - **Bounded look-ahead.** Oha never generates more than 30 seconds ahead of playback.
 - **Nothing running when idle.** The key listener is event-driven and the audio engine is shut off between readings.
-- **Idle unload.** The model is released after ten minutes without use and reloads on the next tap.
+- **Always warm, optionally lean.** The model stays loaded so every read starts at once. Turn on "Free Memory When Idle" in the menu to release it after ten idle minutes, at the cost of a slower first read.
 
 Measured on a MacBook Pro with an M4 Pro and 24 GB of memory:
 
 | | |
 |---|---|
-| Tap to first sound | roughly 0.3–0.5 s |
+| Tap to first sound | roughly 0.2–0.3 s |
 | Generation speed | about 40× faster than real time |
 | CPU when idle | 0% |
-| Memory | about 220–310 MB with the voice loaded, about 400 MB while reading |
+| Memory | about 220–310 MB idle with the voice loaded, about 400 MB while reading |
 
 You can run the same engine benchmark yourself:
 

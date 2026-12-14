@@ -37,8 +37,8 @@ enum Selection {
         }
 
         var text: String?
-        for _ in 0..<12 {
-            try? await Task.sleep(for: .milliseconds(25))
+        for _ in 0..<40 {
+            try? await Task.sleep(for: .milliseconds(8))
             if board.changeCount != before {
                 text = board.string(forType: .string)
                 break

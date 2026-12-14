@@ -39,7 +39,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reader.warmUp()
         // Developer self-test: OHA_SAY="some text" speaks it shortly after launch.
         if let text = ProcessInfo.processInfo.environment["OHA_SAY"] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.reader.speak(text) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.reader.speak(text) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 9) { [weak self] in self?.reader.speak(text) }
         }
     }
 
@@ -182,6 +183,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         speedItem.submenu = speedMenu
         menu.addItem(speedItem)
 
+        let memory = item("Free Memory When Idle (slower start)", #selector(toggleFreeMemory))
+        memory.state = reader.freeMemoryWhenIdle ? .on : .off
+        menu.addItem(memory)
+
         let login = item("Open at Login", #selector(toggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
@@ -212,6 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reader.speed = speeds[sender.tag]
         if reader.phase != .idle { reader.restart() }
     }
+    @objc private func toggleFreeMemory() { reader.freeMemoryWhenIdle.toggle() }
     @objc private func toggleLogin() {
         do {
             if SMAppService.mainApp.status == .enabled {

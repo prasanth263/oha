@@ -25,7 +25,15 @@ final class Reader {
     }
 
     private let lookAheadSeconds = 30.0          // never synthesize further ahead than this
-    private let unloadAfterIdle: TimeInterval = 600   // free the model after 10 idle minutes
+    private let unloadAfterIdle: TimeInterval = 600   // only when "Free Memory When Idle" is on
+    /// Off by default: keeping the model loaded is what makes every read start instantly.
+    var freeMemoryWhenIdle: Bool {
+        get { UserDefaults.standard.bool(forKey: "freeMemoryWhenIdle") }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "freeMemoryWhenIdle")
+            if phase == .idle { scheduleUnload() }
+        }
+    }
 
     private var manager: KokoroAneManager?
     private var modelLoaded = false
@@ -39,6 +47,7 @@ final class Reader {
     private var generationDone = false
     private var unloadTimer: Timer?
     private var requestedAt = 0.0
+    private var loadedAt = 0.0
     private static let debug = ProcessInfo.processInfo.environment["OHA_DEBUG"] != nil
 
     init() {
@@ -80,10 +89,14 @@ final class Reader {
         let voice = self.voice
         let speed = self.speed
         requestedAt = CACurrentMediaTime()
-        task = Task(priority: .utility) { [weak self] in
+        _ = startEngine()   // spin the audio device up while the first words are synthesized
+        // High priority so the first words are not queued behind background work. The total
+        // work is small (about 40x faster than real time) and capped by the look-ahead limit.
+        task = Task(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
                 let manager = try await self.loadedManager()
+                self.loadedAt = CACurrentMediaTime()
                 for piece in pieces {
                     while self.session == id, self.queuedSeconds > self.lookAheadSeconds {
                         try await Task.sleep(for: .milliseconds(200))
@@ -147,6 +160,9 @@ final class Reader {
         self.manager = manager
         if !modelLoaded {
             try await manager.initialize(preloadVoices: [voice], prewarm: .stages)
+            // One discarded run so the text front end and every stage are hot before the first real read.
+            try? await manager.prepareEnglishFrontend()
+            _ = try? await manager.synthesizeDetailed(text: "Ready when you are, right now.", voice: voice, speed: speed)
             modelLoaded = true
         }
         return manager
@@ -168,7 +184,8 @@ final class Reader {
         }
         if phase == .speaking, startEngine() { node.play() }
         if preparing {
-            Log.write(String(format: "first sound after %.0f ms", (CACurrentMediaTime() - requestedAt) * 1000))
+            Log.write(String(format: "first sound after %.0f ms (model ready after %.0f ms)",
+                             (CACurrentMediaTime() - requestedAt) * 1000, (loadedAt - requestedAt) * 1000))
             if Self.debug {
                 NSLog("Oha: first sound after %.0f ms", (CACurrentMediaTime() - requestedAt) * 1000)
             }
@@ -215,6 +232,7 @@ final class Reader {
 
     private func scheduleUnload() {
         unloadTimer?.invalidate()
+        guard freeMemoryWhenIdle else { return }
         unloadTimer = Timer.scheduledTimer(withTimeInterval: unloadAfterIdle, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.phase == .idle, self.modelLoaded else { return }
