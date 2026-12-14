@@ -3,6 +3,15 @@ import ApplicationServices
 
 /// Reads the text currently selected in the frontmost app.
 enum Selection {
+    /// Text selected in one of Oha's own windows (the setup window's sample sentence).
+    @MainActor
+    static func inOwnWindow() -> String? {
+        guard NSApp.isActive, let view = NSApp.keyWindow?.firstResponder as? NSTextView else { return nil }
+        let range = view.selectedRange()
+        guard range.length > 0, let text = view.string as NSString? else { return nil }
+        return text.substring(with: range)
+    }
+
     /// Fast path: ask the focused element through the Accessibility API. No side effects.
     static func viaAccessibility() -> String? {
         let system = AXUIElementCreateSystemWide()
@@ -24,9 +33,7 @@ enum Selection {
     @MainActor
     static func viaCopy() async -> String? {
         let board = NSPasteboard.general
-        let saved: [[(NSPasteboard.PasteboardType, Data)]] = (board.pasteboardItems ?? []).map { item in
-            item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
-        }
+        let saved = Clipboard.snapshot(board)
         let before = board.changeCount
 
         let source = CGEventSource(stateID: .combinedSessionState)
@@ -45,13 +52,7 @@ enum Selection {
             }
         }
         if board.changeCount != before {
-            board.clearContents()
-            let items = saved.map { entries -> NSPasteboardItem in
-                let item = NSPasteboardItem()
-                for (type, data) in entries { item.setData(data, forType: type) }
-                return item
-            }
-            if !items.isEmpty { board.writeObjects(items) }
+            Clipboard.restore(saved, to: board)
         }
         let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (trimmed?.isEmpty ?? true) ? nil : trimmed

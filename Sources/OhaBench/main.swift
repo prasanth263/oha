@@ -44,3 +44,20 @@ if let out {
     try wav.write(to: URL(fileURLWithPath: out))
     print("wrote", out)
 }
+
+// Speech-to-text check: transcribe the clip we just synthesized (or any file passed as arg 3).
+if let path = CommandLine.arguments.count > 3 ? CommandLine.arguments[3] : out {
+    let t1 = now()
+    let models = try await AsrModels.downloadAndLoad(version: .v2)
+    let asr = AsrManager(config: .default)
+    try await asr.loadModels(models)
+    print(String(format: "asr load: %.2fs  rss %.0f MB", now() - t1, rssMB()))
+    let samples = try AudioConverter(sampleRate: 16_000).resampleAudioFile(URL(fileURLWithPath: path))
+    for _ in 0..<2 {
+        var state = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
+        let t2 = now()
+        let result = try await asr.transcribe(samples, decoderState: &state)
+        print(String(format: "asr: %.1fs audio in %.0f ms, rss %.0f MB", Double(samples.count) / 16_000, (now() - t2) * 1000, rssMB()))
+        print("text:", result.text)
+    }
+}

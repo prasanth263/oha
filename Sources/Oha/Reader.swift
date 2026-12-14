@@ -14,6 +14,8 @@ final class Reader {
     private(set) var currentText: String?
     var onChange: (() -> Void)?
     var onError: ((String) -> Void)?
+    /// Whether the voice model has been downloaded and loaded at least once.
+    private(set) var loadState: LoadState = .waiting
 
     var voice: String {
         get { UserDefaults.standard.string(forKey: "voice") ?? "af_heart" }
@@ -159,11 +161,19 @@ final class Reader {
         let manager = self.manager ?? KokoroAneManager(version: .v3)
         self.manager = manager
         if !modelLoaded {
-            try await manager.initialize(preloadVoices: [voice], prewarm: .stages)
+            if loadState != .ready { loadState = .loading }
+            do {
+                try await manager.initialize(preloadVoices: [voice], prewarm: .stages)
+            } catch {
+                loadState = .failed
+                Log.write("voice model failed to load: \(error)")
+                throw error
+            }
             // One discarded run so the text front end and every stage are hot before the first real read.
             try? await manager.prepareEnglishFrontend()
             _ = try? await manager.synthesizeDetailed(text: "Ready when you are, right now.", voice: voice, speed: speed)
             modelLoaded = true
+            loadState = .ready
         }
         return manager
     }

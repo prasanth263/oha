@@ -1,10 +1,19 @@
 import AppKit
+import AVFoundation
 import ApplicationServices
 import ServiceManagement
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let reader = Reader()
+    private let dictation = Dictation()
+    private lazy var setup = SetupWindow { [weak self] model in
+        guard let self else { return }
+        model.voiceState = self.reader.loadState
+        model.speechState = self.dictation.loadState
+    }
+    private var listeningPillTimer: Timer?
+    private var dictationLocked = false
     private let hotKey = HotKey()
     private let pill = Pill()
     private var statusItem: NSStatusItem!
@@ -34,9 +43,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKey.onDoubleTap = { [weak self] in self?.reader.stop() }
         hotKey.onHold = { [weak self] in self?.reader.restart() }
 
-        Log.write("launched; accessibility trusted: \(AXIsProcessTrusted())")
-        ensurePermission(prompt: true)
+        dictation.onChange = { [weak self] in self?.refresh() }
+        dictation.onNotice = { [weak self] message in
+            self?.pill.show(message, symbol: "mic.slash", autoHide: 2)
+        }
+        dictation.onClash = { [weak self] app in
+            self?.pill.show("\(app) is dictating on this key too", symbol: "exclamationmark.triangle", autoHide: 3)
+            self?.setup.model.clashDetected(with: app)
+        }
+        dictation.onWillType = { [weak self] text in self?.setup.model.willType(text) }
+        hotKey.dictationEnabled = { Settings.dictationOn }
+        hotKey.onDictationStart = { [weak self] in self?.dictationStarted() }
+        hotKey.onDictationLock = { [weak self] in
+            self?.dictationLocked = true
+            self?.refresh()
+        }
+        hotKey.onDictationFinish = { [weak self] in self?.dictation.finish() }
+        hotKey.onDictationCancel = { [weak self] in self?.dictation.cancel() }
+
+        installEditMenu()
+        setup.model.onShortcutsChanged = { [weak self] in
+            self?.hotKey.readKey = Settings.readKey
+            self?.hotKey.dictationKey = Settings.dictationKey
+        }
+        setup.model.onRecording = { [weak self] recording in self?.hotKey.suspended = recording }
+        setup.model.onDictationToggled = { [weak self] on in if on { self?.dictation.warmUp() } }
+
+        let trusted = AXIsProcessTrusted()
+        Log.write("launched; accessibility trusted: \(trusted)")
+        // First run, or permission missing: the setup window walks through it instead of bare system prompts.
+        let showSetup = !Settings.setupDone || !trusted
+        ensurePermission(prompt: false)
         reader.warmUp()
+        if Settings.dictationOn { dictation.warmUp() }
+        if showSetup { setup.show() }
         // Developer self-test: OHA_SAY="some text" speaks it shortly after launch.
         if let text = ProcessInfo.processInfo.environment["OHA_SAY"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.reader.speak(text) }
@@ -59,7 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case .idle:
             Task {
-                var selected = Selection.viaAccessibility()
+                var selected = Selection.inOwnWindow() ?? Selection.viaAccessibility()
                 Log.write("selection via accessibility: \(selected?.count ?? 0) chars")
                 if selected == nil {
                     selected = await Selection.viaCopy()
@@ -74,9 +114,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: Dictation
+
+    private func dictationStarted() {
+        dictationLocked = false
+        dictation.start()
+        // Show the pill only once the press has lasted long enough to be a real dictation.
+        listeningPillTimer?.invalidate()
+        listeningPillTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.dictation.phase == .listening else { return }
+                self.refresh()
+            }
+        }
+    }
+
     // MARK: Status
 
     private func refresh() {
+        switch dictation.phase {
+        case .listening:
+            if reader.phase == .speaking { reader.pause() }
+            if dictationLocked {
+                pill.show("Listening · tap \(Settings.dictationKey.label) to finish", symbol: "mic.fill", animating: true)
+            } else if listeningPillTimer?.isValid == false {
+                pill.show("Listening", symbol: "mic.fill", animating: true)
+            }
+            return
+        case .transcribing:
+            pill.show("Transcribing…", symbol: "ellipsis", animating: true)
+            return
+        case .idle:
+            listeningPillTimer?.invalidate()
+        }
         let symbol: String
         switch reader.phase {
         case .idle:
@@ -141,12 +211,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         if !hotKey.isInstalled {
-            menu.addItem(item("Grant Accessibility Access…", #selector(openAccessibilitySettings)))
+            menu.addItem(item("Finish Setup…", #selector(openSetup)))
             menu.addItem(.separator())
         }
         switch reader.phase {
         case .idle:
-            let hint = NSMenuItem(title: "Select text, then tap right ⌘", action: nil, keyEquivalent: "")
+            let hint = NSMenuItem(title: "Select text, then tap \(Settings.readKey.label)", action: nil, keyEquivalent: "")
             hint.isEnabled = false
             menu.addItem(hint)
         case .speaking:
@@ -183,6 +253,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         speedItem.submenu = speedMenu
         menu.addItem(speedItem)
 
+        let dictate = item("Dictation (hold \(Settings.dictationKey.label) to talk)", #selector(toggleDictation))
+        dictate.state = Settings.dictationOn ? .on : .off
+        menu.addItem(dictate)
+        let others = Conflicts.runningDictationApps()
+        if Settings.dictationOn && !others.isEmpty {
+            let note = NSMenuItem(title: "   \(others.joined(separator: ", ")) may use the same key", action: nil, keyEquivalent: "")
+            note.isEnabled = false
+            menu.addItem(note)
+        }
+        menu.addItem(item("Setup and Shortcuts…", #selector(openSetup)))
+
         let memory = item("Free Memory When Idle (slower start)", #selector(toggleFreeMemory))
         memory.state = reader.freeMemoryWhenIdle ? .on : .off
         menu.addItem(memory)
@@ -192,7 +273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(login)
         menu.addItem(.separator())
 
-        let help = NSMenuItem(title: "Tap: read / pause   Double-tap: stop   Hold: restart", action: nil, keyEquivalent: "")
+        let help = NSMenuItem(title: "\(Settings.readKey.label)  tap: read / pause   double-tap: stop   hold: restart", action: nil, keyEquivalent: "")
         help.isEnabled = false
         menu.addItem(help)
         menu.addItem(NSMenuItem(title: "Quit Oha", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -216,6 +297,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func pickSpeed(_ sender: NSMenuItem) {
         reader.speed = speeds[sender.tag]
         if reader.phase != .idle { reader.restart() }
+    }
+    @objc private func toggleDictation() {
+        Settings.dictationOn.toggle()
+        setup.model.dictationOn = Settings.dictationOn
+        if Settings.dictationOn { dictation.warmUp() }
+    }
+    @objc private func openSetup() { setup.show() }
+
+    /// Menu-bar apps have no menu bar of their own, but text fields still need
+    /// Edit commands for Cmd+C and Cmd+V to work (used by the setup window).
+    private func installEditMenu() {
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let editItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        editItem.submenu = edit
+        let main = NSMenu()
+        main.addItem(NSMenuItem(title: "Oha", action: nil, keyEquivalent: ""))
+        main.addItem(editItem)
+        NSApp.mainMenu = main
     }
     @objc private func toggleFreeMemory() { reader.freeMemoryWhenIdle.toggle() }
     @objc private func toggleLogin() {

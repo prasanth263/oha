@@ -4,16 +4,21 @@
 
 <h1 align="center">Oha</h1>
 
-<p align="center">Select text anywhere on your Mac, tap one key, hear it read aloud.<br>
-Runs entirely on your machine. No account, no API key, no cost.</p>
+<p align="center">Tap a key to hear selected text read aloud. Hold a key to type with your voice.<br>
+Runs entirely on your Mac. No account, no API key, no cost.</p>
 
 ---
 
-Oha is a tiny macOS menu-bar app. Highlight text in any app, tap the **right Command** key, and a natural voice reads it to you. It uses the open [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) speech model running locally through Core ML.
+Oha is a tiny macOS menu-bar app that does two things, both offline:
+
+- **Read aloud.** Highlight text in any app, tap **right Command**, and a natural voice reads it. Uses the open [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) speech model.
+- **Dictation.** Hold **Option**, speak, release, and your words are typed at the cursor. Uses NVIDIA's open [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) model (English).
+
+Both models run locally through Core ML.
 
 ## Controls
 
-One key does everything: the **right Command** key (⌘ to the right of the space bar).
+### Read aloud: right Command
 
 | Gesture | What happens |
 |---|---|
@@ -24,9 +29,27 @@ One key does everything: the **right Command** key (⌘ to the right of the spac
 | Hold for half a second | Restarts from the beginning |
 | Tap with different text selected | Switches to the new text |
 
-Normal shortcuts that use right Command (such as ⌘C) are unaffected: Oha only reacts when the key is pressed and released on its own.
+### Dictation: Option
 
-A small pill at the top of the screen shows whether Oha is preparing, reading or paused. The menu-bar icon lets you pick a voice (ten English voices), a speed, and whether Oha opens at login.
+| Gesture | What happens |
+|---|---|
+| Hold, speak, release | Types what you said at the cursor |
+| Double-tap | Keeps listening; tap once more to finish |
+| Esc while listening | Cancels |
+
+Normal shortcuts that use these keys (⌘C, ⌥←) are unaffected: Oha only reacts when the key is pressed on its own, and the microphone stays off for ordinary shortcuts.
+
+A small pill at the top of the screen shows what Oha is doing. The menu-bar icon lets you pick a voice (ten English voices) and a speed, turn dictation off, and open Oha at login.
+
+### Changing the keys
+
+Open **Setup and Shortcuts…** from the menu, press **Change**, then press the key you want. Either Command, Option or Control key, or fn, can be used.
+
+### If another app uses the same key
+
+macOS does not arbitrate lone modifier keys: every app watching a key reacts to it. To keep your words from being typed twice, Oha checks which programs switch the microphone on during your key press. If another app starts recording at that moment, Oha stays silent for that press and tells you which app it was. The fix is to give one of the two a different key.
+
+This cannot catch an app that keeps the microphone open all the time, or one that is slow to start recording. The setup window's "Try it" box double-checks by confirming your words landed once.
 
 ## Requirements
 
@@ -62,10 +85,14 @@ cd oha && ./build.sh
 open Oha.app
 ```
 
-On first launch:
+> Homebrew currently installs 0.1.0, which has reading only. For the latest, including dictation, use `brew install --HEAD prasanth263/tap/oha` or build from source.
 
-1. macOS asks for **Accessibility** access. Oha needs it to notice the right Command key and to read your selected text. Turn it on in System Settings → Privacy & Security → Accessibility.
-2. Oha downloads the Kokoro model from Hugging Face (about 770 MB on disk, stored in `~/.cache/fluidaudio`). This happens once; after that Oha works offline.
+On first launch a setup window walks through four steps:
+
+1. **Permissions.** Accessibility, so Oha can notice your shortcut keys, read selected text and paste dictated text. Microphone, used only while you hold the dictation key.
+2. **Models.** Downloaded once from Hugging Face: about 770 MB for the reading voice and 450 MB for speech recognition. After that Oha works offline.
+3. **Shortcuts.** Keep the defaults or choose your own keys.
+4. **Try it.** A sentence to read aloud and a box to dictate into.
 
 > **Note:** Oha is signed locally without a developer certificate, so macOS forgets the Accessibility permission each time you rebuild or upgrade. Remove Oha from the Accessibility list and add it again afterwards.
 
@@ -84,7 +111,8 @@ Measured on a MacBook Pro with an M4 Pro and 24 GB of memory:
 | Tap to first sound | roughly 0.2–0.3 s |
 | Generation speed | about 40× faster than real time |
 | CPU when idle | 0% |
-| Memory | about 220–310 MB idle with the voice loaded, about 400 MB while reading |
+| Dictation, release to typed text | about 0.1 s for a few seconds of speech |
+| Memory | about 220–310 MB with reading only, about 560 MB with dictation on as well |
 
 You can run the same engine benchmark yourself:
 
@@ -94,23 +122,29 @@ swift run -c release OhaBench
 
 ## Privacy
 
-- Speech is generated on your Mac. Selected text is never sent anywhere.
+- Speech is generated and recognised on your Mac. Neither selected text nor recorded audio is sent anywhere, and audio is not saved.
 - The only network use is the one-time model download.
-- The key listener only checks *whether* another key was pressed together with right Command. It does not record which keys you press.
+- The microphone is opened only while the dictation key is held.
+- The key listener only checks *whether* another key was pressed together with a shortcut key. It does not record which keys you press.
+- To warn about key clashes, Oha looks at the names of running apps and at which apps have the microphone open. This stays on your Mac.
 - Oha keeps a small diagnostic log at `~/Library/Logs/Oha.log`. It records events such as "tap detected" and character counts, never the text itself.
 
 ## Known limits
 
 - Some apps do not expose their selection to other apps. There, Oha briefly presses ⌘C to read the selection and then restores your clipboard. In those apps, double-tap to stop before starting a new selection.
 - English voices only for now. Kokoro supports more languages, but they are not wired up.
-- The trigger key is fixed to right Command.
+- Dictation is English only and pastes plain text; there is no history or custom vocabulary.
+- Dictated text is inserted by pasting, so your clipboard is replaced for a moment and then restored.
 
 ## Project layout
 
 | Path | Purpose |
 |---|---|
-| `Sources/Oha/main.swift` | Menu bar, gestures, permission handling |
-| `Sources/Oha/HotKey.swift` | Right Command tap, double-tap and hold detection |
+| `Sources/Oha/main.swift` | Menu bar and wiring |
+| `Sources/Oha/HotKey.swift` | Tap, double-tap and hold detection for both keys |
+| `Sources/Oha/Dictation.swift` | Microphone capture, Parakeet transcription, pasting, clash detection |
+| `Sources/Oha/Setup.swift` | First-run setup window |
+| `Sources/Oha/Settings.swift` | Shortcut choices and known-app warnings |
 | `Sources/Oha/Selection.swift` | Reading the selected text |
 | `Sources/Oha/Reader.swift` | Kokoro synthesis and audio playback |
 | `Sources/Oha/TextPrep.swift` | Cleaning text and splitting it into sentences |
@@ -121,8 +155,9 @@ swift run -c release OhaBench
 ## Credits
 
 - [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad, Apache-2.0
+- [Parakeet TDT 0.6B v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) by NVIDIA, CC-BY-4.0
 - [FluidAudio](https://github.com/FluidInference/FluidAudio) by Fluid Inference, Apache-2.0
-- Inspired by [Hex](https://github.com/anomalyco/hex), which does the reverse: voice to text
+- Inspired by [Hex](https://github.com/anomalyco/hex), whose press-and-hold dictation set the bar
 
 ## Licence
 
