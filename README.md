@@ -85,8 +85,6 @@ cd oha && ./build.sh
 open Oha.app
 ```
 
-> Homebrew currently installs 0.1.0, which has reading only. For the latest, including dictation, use `brew install --HEAD prasanth263/tap/oha` or build from source.
-
 On first launch a setup window walks through four steps:
 
 1. **Permissions.** Accessibility, so Oha can notice your shortcut keys, read selected text and paste dictated text. Microphone, used only while you hold the dictation key.
