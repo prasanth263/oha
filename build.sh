@@ -3,8 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-swift build -c release --product Oha
-BIN=$(swift build -c release --show-bin-path)
+# SWIFT_BUILD_FLAGS lets packagers pass extra flags, e.g. --disable-sandbox under Homebrew.
+# shellcheck disable=SC2086
+swift build -c release --product Oha ${SWIFT_BUILD_FLAGS:-}
+BIN=$(swift build -c release --show-bin-path ${SWIFT_BUILD_FLAGS:-})
 APP=Oha.app
 
 rm -rf "$APP"
