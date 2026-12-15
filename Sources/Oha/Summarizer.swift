@@ -20,6 +20,9 @@ final class Summarizer: @unchecked Sendable {
     private let lock = NSLock()
     private var model: OpaquePointer?
     private var context: OpaquePointer?
+    /// Tokens the context has already processed. A new prompt that starts the same way
+    /// (the fixed instructions always do) skips that part.
+    private var processed: [llama_token] = []
     private var downloadTask: URLSessionDownloadTask?
     private var preparing: Task<Void, Error>?
     private var unloadWork: DispatchWorkItem?
@@ -45,14 +48,19 @@ final class Summarizer: @unchecked Sendable {
         return Int((downloadTask?.countOfBytesReceived ?? 0) / 1_000_000)
     }
 
-    /// Downloads the model if needed and loads it, so the first summary is quick.
+    /// Downloads the model if needed. It is loaded only when there is something to
+    /// summarise: loading takes well under a second, so holding gigabytes ready is not worth it.
     func prepare() {
         Task(priority: .utility) {
             guard (try? await self.ready()) != nil else { return }
-            // Load into memory now so the first summary does not pay for it.
+            // The first start after an install compiles the GPU code, which can take many
+            // seconds. Get that over with now rather than during the first summary. Later starts
+            // take a moment, so they wait until needed: the engine alone holds about 140 MB.
+            let version = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+            guard UserDefaults.standard.string(forKey: "summaryEngineCompiledFor") != version else { return }
             self.queue.async {
-                try? self.loadIfNeeded()
-                self.scheduleUnload()
+                _ = Self.backend
+                UserDefaults.standard.set(version, forKey: "summaryEngineCompiledFor")
             }
         }
     }
@@ -68,12 +76,14 @@ final class Summarizer: @unchecked Sendable {
                 do {
                     try self.loadIfNeeded()
                     let started = CFAbsoluteTimeGetCurrent()
-                    let (output, promptTokens, newTokens) = try self.generate(prompt, maxTokens: style == .reply ? 160 : 260)
-                    Log.write(String(format: "summary: %d tokens in, %d out, %.1f s",
-                                     promptTokens, newTokens, CFAbsoluteTimeGetCurrent() - started))
+                    let result = try self.generate(prompt, maxTokens: style == .reply ? 160 : 260)
+                    Log.write(String(format: "summary: %d tokens in (%d cached), %d out, %.1f s",
+                                     result.promptTokens, result.cachedTokens, result.newTokens,
+                                     CFAbsoluteTimeGetCurrent() - started))
                     self.scheduleUnload()
-                    continuation.resume(returning: output)
+                    continuation.resume(returning: result.text)
                 } catch {
+                    self.scheduleUnload()
                     continuation.resume(throwing: error)
                 }
             }
@@ -85,15 +95,24 @@ final class Summarizer: @unchecked Sendable {
         queue.async { self.free() }
     }
 
+    /// Frees the model before the process exits. llama.cpp aborts if it is still loaded at that point.
+    func shutDown() {
+        lock.lock(); stopping = true; lock.unlock()
+        queue.sync { self.free() }
+    }
+    private var stopping = false
+    private var isStopping: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return stopping
+    }
+
     // MARK: Prompt
 
-    private static func prompt(for text: String, style: Style) -> String {
-        // Long replies keep their opening and their ending, where the outcome and the asks are.
-        var body = text
-        let limit = 14_000
-        if body.count > limit {
-            body = String(body.prefix(9_000)) + "\n[…]\n" + String(body.suffix(5_000))
-        }
+    /// The part that never changes comes first, so it can stay cached between summaries.
+    private struct Prompt { var fixed: String, body: String, ending: String }
+
+    private static func prompt(for text: String, style: Style) -> Prompt {
+        let ending = "<|im_end|>\n<|im_start|>assistant\n"
         if style == .selection {
             let system = """
             You turn a piece of text into a short spoken summary for someone who would rather listen than read. \
@@ -101,7 +120,7 @@ final class Summarizer: @unchecked Sendable {
             Use three to six plain sentences, at most 120 words. No markdown, lists, code or links. \
             Do not add opinions or anything that is not in the text. Output only the spoken summary.
             """
-            return "<|im_start|>system\n\(system)<|im_end|>\n<|im_start|>user\nText:\n\n\(body)<|im_end|>\n<|im_start|>assistant\n"
+            return Prompt(fixed: "<|im_start|>system\n\(system)<|im_end|>\n<|im_start|>user\nText:\n\n", body: text, ending: ending)
         }
         let system = """
         You turn a coding assistant's written reply into a short spoken update for the person it is working with. \
@@ -111,7 +130,7 @@ final class Summarizer: @unchecked Sendable {
         Keep the assistant's first-person voice. No markdown, lists, code, file paths or commands. \
         Do not add anything that is not in the reply. Output only the spoken update.
         """
-        return "<|im_start|>system\n\(system)<|im_end|>\n<|im_start|>user\nReply:\n\n\(body)<|im_end|>\n<|im_start|>assistant\n"
+        return Prompt(fixed: "<|im_start|>system\n\(system)<|im_end|>\n<|im_start|>user\nReply:\n\n", body: text, ending: ending)
     }
 
     // MARK: Download
@@ -186,12 +205,15 @@ final class Summarizer: @unchecked Sendable {
     // MARK: Model (always on `queue`)
 
     private static let backend: Void = {
+        let started = CFAbsoluteTimeGetCurrent()
         llama_log_set({ _, _, _ in }, nil)
         llama_backend_init()
+        Log.write(String(format: "summary engine: ready in %.1f s", CFAbsoluteTimeGetCurrent() - started))
     }()
 
     private func loadIfNeeded() throws {
         unloadWork?.cancel()
+        guard !isStopping else { throw Failure.load }
         guard context == nil else { return }
         _ = Self.backend
         let started = CFAbsoluteTimeGetCurrent()
@@ -199,8 +221,13 @@ final class Summarizer: @unchecked Sendable {
         modelParams.n_gpu_layers = 999
         guard let model = llama_model_load_from_file(Self.modelFile.path, modelParams) else { throw Failure.load }
         var contextParams = llama_context_default_params()
-        contextParams.n_ctx = 8192
-        contextParams.n_batch = 2048
+        // Working memory is reserved up front for the whole context, so keep it to what a
+        // summary needs and store it in 8 bits: about 0.5 GB in all instead of 1.35 GB.
+        contextParams.n_ctx = 4096
+        contextParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+        contextParams.type_k = GGML_TYPE_Q8_0
+        contextParams.type_v = GGML_TYPE_Q8_0
+        contextParams.n_batch = 512
         contextParams.n_threads = 4
         contextParams.n_threads_batch = 4
         guard let context = llama_init_from_model(model, contextParams) else {
@@ -218,36 +245,65 @@ final class Summarizer: @unchecked Sendable {
         if context != nil { Log.write("summary model: unloaded") }
         context = nil
         model = nil
+        processed = []
     }
 
-    /// Releases about 3 GB once summaries have not been needed for a while.
+    /// Releases the memory once summaries have not been needed for a while.
     private func scheduleUnload() {
         unloadWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.free() }
         unloadWork = work
-        queue.asyncAfter(deadline: .now() + 900, execute: work)
+        queue.asyncAfter(deadline: .now() + 120, execute: work)
     }
 
-    private func generate(_ prompt: String, maxTokens: Int) throws -> (String, Int, Int) {
+    private struct Output { var text: String, promptTokens: Int, cachedTokens: Int, newTokens: Int }
+
+    private func tokens(_ text: String, vocab: OpaquePointer?, special: Bool) throws -> [llama_token] {
+        var buffer = [llama_token](repeating: 0, count: text.utf8.count + 16)
+        let count = llama_tokenize(vocab, text, Int32(text.utf8.count), &buffer, Int32(buffer.count), special, special)
+        guard count >= 0 else { throw Failure.generation }
+        return Array(buffer[0..<Int(count)])
+    }
+
+    private func generate(_ prompt: Prompt, maxTokens: Int) throws -> Output {
         guard let model, let context else { throw Failure.load }
         let vocab = llama_model_get_vocab(model)
-        llama_memory_clear(llama_get_memory(context), true)
 
-        var tokens = [llama_token](repeating: 0, count: prompt.utf8.count + 16)
-        let count = llama_tokenize(vocab, prompt, Int32(prompt.utf8.count), &tokens, Int32(tokens.count), true, true)
-        guard count > 0 else { throw Failure.generation }
-        tokens.removeLast(tokens.count - Int(count))
-        guard tokens.count + maxTokens < Int(llama_n_ctx(context)) else { throw Failure.tooLong }
+        let fixed = try tokens(prompt.fixed, vocab: vocab, special: true)
+        let ending = try tokens(prompt.ending, vocab: vocab, special: true)
+        // The text itself is never allowed to carry control tokens.
+        var body = try tokens(prompt.body, vocab: vocab, special: false)
+        let gap = try tokens("\n[…]\n", vocab: vocab, special: false)
+        let room = Int(llama_n_ctx(context)) - fixed.count - ending.count - gap.count - maxTokens - 8
+        guard room > 0 else { throw Failure.tooLong }
+        if body.count > room {
+            // Keep the opening and the ending, where the outcome and the asks are.
+            let head = room * 2 / 3
+            body = Array(body.prefix(head)) + gap + Array(body.suffix(room - head))
+        }
+        var tokens = fixed + body + ending
 
-        var offset = 0
+        // Reuse whatever the previous prompt had in common with this one, at least leaving the last token to process.
+        let memory = llama_get_memory(context)
+        var cached = zip(processed, tokens).prefix { $0 == $1 }.count
+        cached = min(cached, tokens.count - 1)
+        processed = []
+        if cached == 0 || !llama_memory_seq_rm(memory, 0, Int32(cached), -1) {
+            llama_memory_clear(memory, true)
+            cached = 0
+        }
+
+        var offset = cached
         while offset < tokens.count {
-            let size = min(2048, tokens.count - offset)
+            guard !isStopping else { throw Failure.generation }
+            let size = min(512, tokens.count - offset)
             let status = tokens.withUnsafeMutableBufferPointer { buffer in
                 llama_decode(context, llama_batch_get_one(buffer.baseAddress! + offset, Int32(size)))
             }
             guard status == 0 else { throw Failure.generation }
             offset += size
         }
+        processed = tokens
 
         guard let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()) else { throw Failure.generation }
         defer { llama_sampler_free(sampler) }
@@ -259,7 +315,7 @@ final class Summarizer: @unchecked Sendable {
         var bytes = [UInt8]()
         var produced = 0
         var piece = [CChar](repeating: 0, count: 256)
-        while produced < maxTokens {
+        while produced < maxTokens, !isStopping {
             var token = llama_sampler_sample(sampler, context, -1)
             if llama_vocab_is_eog(vocab, token) { break }
             let length = llama_token_to_piece(vocab, token, &piece, Int32(piece.count), 0, false)
@@ -269,6 +325,6 @@ final class Summarizer: @unchecked Sendable {
         }
         let text = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw Failure.generation }
-        return (text, tokens.count, produced)
+        return Output(text: text, promptTokens: tokens.count, cachedTokens: cached, newTokens: produced)
     }
 }

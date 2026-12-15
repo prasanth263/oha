@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var speakingAnnouncement = false
     private var pausedForMic = false
     private var courtesyTimer: Timer?
+    private var memoryPressure: DispatchSourceMemoryPressure?
     /// The selection behind the summary being read, so a second tap pauses instead of starting over.
     private var summarisedSelection: String?
     private lazy var setup = SetupWindow { [weak self] model in
@@ -91,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         setup.model.onRecording = { [weak self] recording in self?.hotKey.suspended = recording }
         setup.model.onClaudeToggled = { [weak self] on in self?.setClaude(on) }
+        watchMemoryPressure()
         Announce.listen { [weak self] message in self?.announce(message) }
         if Settings.summariseSelections { summarizer.prepare() }
         if Settings.announceOn {
@@ -112,6 +114,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let text = ProcessInfo.processInfo.environment["OHA_SAY"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in self?.read(text) }
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        summarizer.shutDown()
+    }
+
+    /// Gives memory back when macOS says the Mac is running short.
+    private func watchMemoryPressure() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self, weak source] in
+            guard let self, let event = source?.data else { return }
+            MainActor.assumeIsolated {
+                self.summarizer.unload()
+                if event.contains(.critical) { self.reader.unloadIfIdle() }
+            }
+        }
+        source.activate()
+        memoryPressure = source
     }
 
     // MARK: Gestures
@@ -283,8 +303,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func dictationStarted() {
         dictationLocked = false
-        dictation.start()
-        // Show the pill only once the press has lasted long enough to be a real dictation.
+        // Show the pill, and end any reading, only once the press has lasted long enough to be a
+        // real dictation. Set before starting, because starting already refreshes the status.
         listeningPillTimer?.invalidate()
         listeningPillTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in
             Task { @MainActor in
@@ -292,6 +312,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.refresh()
             }
         }
+        dictation.start()
+    }
+
+    /// Once the person is really talking, whatever was being read is over; it does not come back afterwards.
+    private func stopForDictation() {
+        guard reader.phase != .idle else { return }
+        pausedForMic = false
+        speakingAnnouncement = false
+        reader.stop()
     }
 
     // MARK: Status
@@ -299,11 +328,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refresh() {
         switch dictation.phase {
         case .listening:
-            if reader.phase == .speaking {
+            if dictationLocked || listeningPillTimer?.isValid == false {
+                stopForDictation()
+            } else if reader.phase == .speaking {
+                // Too early to tell dictation from a shortcut such as Option+arrow: go quiet now,
+                // and carry on only if it turns out to be a shortcut.
                 reader.pause()
                 pausedForMic = true
                 startCourtesyTimer()
-                speakingAnnouncement = true   // lets the timer resume it when dictation ends
+                speakingAnnouncement = true
             }
             if dictationLocked {
                 pill.show("Listening · tap \(Settings.dictationKey.label) to finish", symbol: "mic.fill", animating: true)
@@ -312,6 +345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return
         case .transcribing:
+            stopForDictation()
             pill.show("Transcribing…", symbol: "ellipsis", animating: true)
             return
         case .idle:

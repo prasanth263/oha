@@ -38,6 +38,8 @@ Speech runs through Core ML and summaries through llama.cpp, all on your Mac.
 | Double-tap | Keeps listening; tap once more to finish |
 | Esc while listening | Cancels |
 
+Starting to dictate stops anything Oha is reading.
+
 Normal shortcuts that use these keys (⌘C, ⌥←) are unaffected: Oha only reacts when the key is pressed on its own, and the microphone stays off for ordinary shortcuts.
 
 A small pill at the top of the screen shows what Oha is doing. The menu-bar icon lets you pick a voice (ten English voices) and a speed, turn dictation off, and open Oha at login.
@@ -119,7 +121,8 @@ On first launch a setup window walks through five steps:
 - **Sentence streaming.** The first sentence is spoken while the rest is generated, so a long selection starts as quickly as a short one.
 - **Bounded look-ahead.** Oha never generates more than 30 seconds ahead of playback.
 - **Nothing running when idle.** The key listener is event-driven and the audio engine is shut off between readings.
-- **Always warm, optionally lean.** The model stays loaded so every read starts at once. Turn on "Free Memory When Idle" in the menu to release it after ten idle minutes, at the cost of a slower first read.
+- **Summaries on demand.** The summary model loads in under a second when there is something to summarise and is freed after two idle minutes, or sooner if macOS reports the Mac is short of memory. Its 2.5 GB file is mapped, so macOS can drop those pages whenever it needs the room.
+- **Always warm, optionally lean.** The voice model stays loaded so every read starts at once. Turn on "Free Memory When Idle" in the menu to release it after ten idle minutes, at the cost of a slower first read.
 
 Measured on a MacBook Pro with an M4 Pro and 24 GB of memory:
 
@@ -130,7 +133,7 @@ Measured on a MacBook Pro with an M4 Pro and 24 GB of memory:
 | CPU when idle | 0% |
 | Dictation, release to typed text | about 0.5 s for a few seconds of speech |
 | Summary of a 1,000–2,300 character text | about 1.5–3 s |
-| Memory | about 220–310 MB with reading only, about 560 MB with dictation on as well, about 3.9 GB while the summary model is loaded (released after 15 idle minutes) |
+| Memory (as Activity Monitor counts it) | about 300–425 MB idle, about 900 MB while a summary is being written and for two minutes after |
 
 You can run the same engine benchmark yourself:
 

@@ -240,6 +240,14 @@ final class Reader {
         if startEngine() { node.play() }
     }
 
+    /// Frees the voice model if nothing is being read. The next read loads it again, about a second slower.
+    func unloadIfIdle() {
+        guard phase == .idle, modelLoaded else { return }
+        modelLoaded = false
+        Log.write("voice model: unloaded, the Mac is short of memory")
+        Task { [manager] in await manager?.cleanup() }
+    }
+
     private func scheduleUnload() {
         unloadTimer?.invalidate()
         guard freeMemoryWhenIdle else { return }
