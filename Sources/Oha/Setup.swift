@@ -17,6 +17,10 @@ final class SetupModel: ObservableObject {
     @Published var readKey = Settings.readKey
     @Published var dictationKey = Settings.dictationKey
     @Published var dictationOn = Settings.dictationOn
+    @Published var claudeOn = Settings.announceOn
+    @Published var claudeFound = ClaudeHook.claudeCodeFound
+    @Published var summaryState = LoadState.waiting
+    @Published var summaryMB = 0.0
     @Published var recording: Role?
     @Published var recordingHint: String?
     @Published var otherApps: [String] = []
@@ -60,6 +64,7 @@ final class SetupModel: ObservableObject {
     var onShortcutsChanged: (() -> Void)?
     var onDictationToggled: ((Bool) -> Void)?
     var onRecording: ((Bool) -> Void)?
+    var onClaudeToggled: ((Bool) -> Void)?
     var onDone: (() -> Void)?
 
     func set(_ key: ModKey, for role: Role) {
@@ -164,7 +169,22 @@ private struct SetupView: View {
                 }
             }
 
-            section("4", "Try it") {
+            section("4", "Claude Code") {
+                Toggle("Read Claude Code replies aloud", isOn: Binding(
+                    get: { model.claudeOn }, set: { model.onClaudeToggled?($0) }))
+                    .toggleStyle(.switch)
+                    .disabled(!model.claudeFound)
+                if model.claudeOn {
+                    modelRow("Summary model", state: model.summaryState, mb: model.summaryMB, total: 2_497)
+                }
+                Text(model.claudeFound
+                     ? "When Claude Code finishes a reply, Oha says the short version: what was done, what failed, and what it needs from you. Turning this on adds one hook to Claude Code's settings and downloads a 2.5 GB model; turning it off removes the hook."
+                     : "Claude Code was not found on this Mac.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            section("5", "Try it") {
                 Text("Select this sentence, then tap \(model.readKey.label) to hear it.")
                     .textSelection(.enabled)
                 if model.dictationOn {

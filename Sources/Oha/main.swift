@@ -7,10 +7,23 @@ import ServiceManagement
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let reader = Reader()
     private let dictation = Dictation()
+    private let summarizer = Summarizer()
+    private var summarising = false
+    /// A summary ready to be spoken once the person stops dictating or listening.
+    private var pendingSpoken: (text: String, at: Date)?
+    /// The reader is speaking something the person did not ask for by key press.
+    private var speakingAnnouncement = false
+    private var pausedForMic = false
+    private var courtesyTimer: Timer?
+    /// The selection behind the summary being read, so a second tap pauses instead of starting over.
+    private var summarisedSelection: String?
     private lazy var setup = SetupWindow { [weak self] model in
         guard let self else { return }
         model.voiceState = self.reader.loadState
         model.speechState = self.dictation.loadState
+        model.summaryState = self.summarizer.loadState
+        model.summaryMB = Double(self.summarizer.downloadedMB)
+        model.claudeFound = ClaudeHook.claudeCodeFound
     }
     private var listeningPillTimer: Timer?
     private var dictationLocked = false
@@ -35,15 +48,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         refresh()
 
-        reader.onChange = { [weak self] in self?.refresh() }
+        reader.onChange = { [weak self] in
+            self?.refresh()
+            self?.announcePending()
+        }
         reader.onError = { [weak self] message in
             self?.pill.show(message, symbol: "exclamationmark.triangle", autoHide: 2)
         }
         hotKey.onTap = { [weak self] in self?.tapped() }
-        hotKey.onDoubleTap = { [weak self] in self?.reader.stop() }
+        hotKey.onDoubleTap = { [weak self] in
+            self?.pendingSpoken = nil
+            self?.speakingAnnouncement = false
+            self?.reader.stop()
+        }
         hotKey.onHold = { [weak self] in self?.reader.restart() }
 
-        dictation.onChange = { [weak self] in self?.refresh() }
+        dictation.onChange = { [weak self] in
+            self?.refresh()
+            self?.announcePending()
+        }
         dictation.onNotice = { [weak self] message in
             self?.pill.show(message, symbol: "mic.slash", autoHide: 2)
         }
@@ -67,6 +90,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.hotKey.dictationKey = Settings.dictationKey
         }
         setup.model.onRecording = { [weak self] recording in self?.hotKey.suspended = recording }
+        setup.model.onClaudeToggled = { [weak self] on in self?.setClaude(on) }
+        Announce.listen { [weak self] message in self?.announce(message) }
+        if Settings.summariseSelections { summarizer.prepare() }
+        if Settings.announceOn {
+            summarizer.prepare()
+            // The hook names this copy of the app; fix it if another copy was used last.
+            if ClaudeHook.needsRepair { try? ClaudeHook.install() }
+        }
         setup.model.onDictationToggled = { [weak self] on in if on { self?.dictation.warmUp() } }
 
         let trusted = AXIsProcessTrusted()
@@ -79,8 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if showSetup { setup.show() }
         // Developer self-test: OHA_SAY="some text" speaks it shortly after launch.
         if let text = ProcessInfo.processInfo.environment["OHA_SAY"] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.reader.speak(text) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 9) { [weak self] in self?.reader.speak(text) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in self?.read(text) }
         }
     }
 
@@ -90,8 +120,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch reader.phase {
         case .speaking, .paused:
             // New text selected: switch to it. Same or no selection: pause or continue.
-            if let selected = Selection.viaAccessibility(), selected != reader.currentText {
-                reader.speak(selected)
+            if let selected = Selection.viaAccessibility(),
+               selected != reader.currentText, selected != summarisedSelection {
+                read(selected)
             } else if reader.phase == .speaking {
                 reader.pause()
             } else {
@@ -106,13 +137,147 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     Log.write("selection via copy: \(selected?.count ?? 0) chars")
                 }
                 if let selected {
-                    reader.speak(selected)
+                    read(selected)
                 } else {
                     pill.show("No text selected", symbol: "text.cursor", autoHide: 1.5)
                 }
             }
         }
     }
+
+    /// Reads a selection: as it is, or as a summary when it is long and the option is on.
+    private func read(_ selected: String) {
+        summarisedSelection = nil
+        speakingAnnouncement = false   // asked for by key press: never held back for the microphone
+        let text = TextPrep.clean(selected)
+        guard Settings.summariseSelections, text.count > Settings.longSelection, !summarising else {
+            reader.speak(selected)
+            return
+        }
+        reader.stop()
+        summarising = true
+        refresh()
+        Task {
+            let spoken = try? await summarizer.summarise(text, style: .selection)
+            summarising = false
+            if let spoken, ProcessInfo.processInfo.environment["OHA_LOG_SUMMARY"] != nil {
+                Log.write("summary text: \(spoken)")
+            }
+            if spoken != nil { summarisedSelection = selected }
+            // If the summary fails, reading the whole thing is better than silence.
+            reader.speak(spoken ?? selected)
+            refresh()
+        }
+    }
+
+    // MARK: Spoken summaries
+
+    /// True while speaking unasked would interrupt: a reading, a summary in progress, Oha's own
+    /// dictation, or any other app using the microphone (another dictation tool, or a call).
+    private var busyForAnnouncement: Bool {
+        reader.phase != .idle || dictation.phase != .idle || summarising || !MicWatch.processesRecording().isEmpty
+    }
+
+    /// Another program finished something and handed over its text.
+    private func announce(_ message: Announce.Message) {
+        guard Settings.announceOn else { return }
+        // Only the session being worked in speaks; sessions finishing in the background stay quiet.
+        if let transcript = message.transcript, !ClaudeSessions.isCurrent(transcript: transcript) {
+            Log.write("announce from \(message.source): background session, not spoken")
+            return
+        }
+        let text = TextPrep.clean(message.text)
+        guard !text.isEmpty else { return }
+        // Short replies are already the short version.
+        guard text.count > 400 else {
+            deliver(text, source: message.source)
+            return
+        }
+        Log.write("announce from \(message.source): \(text.count) chars")
+        // Summarising makes no sound, so it can run while the person is still talking.
+        Task {
+            let spoken = try? await summarizer.summarise(text)
+            if let spoken, ProcessInfo.processInfo.environment["OHA_LOG_SUMMARY"] != nil {
+                Log.write("summary text: \(spoken)")   // developer aid; the log normally holds no text
+            }
+            guard let spoken else {
+                Log.write("summary failed")
+                return
+            }
+            deliver(spoken, source: message.source)
+        }
+    }
+
+    /// Speaks now if that interrupts nothing; otherwise holds the newest text until it is quiet.
+    private func deliver(_ spoken: String, source: String) {
+        if busyForAnnouncement {
+            Log.write("announce from \(source): held until dictation or reading ends")
+            pendingSpoken = (spoken, Date())
+            startCourtesyTimer()
+        } else {
+            speakingAnnouncement = true
+            reader.speak(spoken)
+            startCourtesyTimer()
+        }
+    }
+
+    private func announcePending() {
+        guard let pending = pendingSpoken, !busyForAnnouncement else { return }
+        pendingSpoken = nil
+        // News from a long call ago is no longer news.
+        guard Date().timeIntervalSince(pending.at) < 600 else { return }
+        speakingAnnouncement = true
+        reader.speak(pending.text)
+    }
+
+    /// While a summary is waiting or being spoken, watches the microphone twice a second:
+    /// starts the waiting summary once it is quiet, and pauses a summary if dictation begins.
+    private func startCourtesyTimer() {
+        guard courtesyTimer == nil else { return }
+        courtesyTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.courtesyTick() }
+        }
+    }
+
+    private func courtesyTick() {
+        let micBusy = dictation.phase != .idle || !MicWatch.processesRecording().isEmpty
+        if speakingAnnouncement {
+            if reader.phase == .speaking, micBusy {
+                reader.pause()
+                pausedForMic = true
+            } else if reader.phase == .paused, pausedForMic, !micBusy {
+                pausedForMic = false
+                reader.resume()
+            } else if reader.phase == .idle {
+                speakingAnnouncement = false
+                pausedForMic = false
+            }
+        }
+        announcePending()
+        if pendingSpoken == nil, !speakingAnnouncement {
+            courtesyTimer?.invalidate()
+            courtesyTimer = nil
+        }
+    }
+
+    private func setClaude(_ on: Bool) {
+        do {
+            if on { try ClaudeHook.install() } else { try ClaudeHook.remove() }
+        } catch {
+            Log.write("claude code hook change failed: \(error)")
+            pill.show("Couldn't change Claude Code settings", symbol: "exclamationmark.triangle", autoHide: 3)
+            setup.model.claudeOn = Settings.announceOn
+            return
+        }
+        Settings.announceOn = on
+        setup.model.claudeOn = on
+        if on { summarizer.prepare() } else if !Settings.summariseSelections { summarizer.unload() }
+    }
+    @objc private func toggleSummariseSelections() {
+        Settings.summariseSelections.toggle()
+        if Settings.summariseSelections { summarizer.prepare() } else if !Settings.announceOn { summarizer.unload() }
+    }
+    @objc private func toggleClaude() { setClaude(!Settings.announceOn) }
 
     // MARK: Dictation
 
@@ -134,7 +299,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refresh() {
         switch dictation.phase {
         case .listening:
-            if reader.phase == .speaking { reader.pause() }
+            if reader.phase == .speaking {
+                reader.pause()
+                pausedForMic = true
+                startCourtesyTimer()
+                speakingAnnouncement = true   // lets the timer resume it when dictation ends
+            }
             if dictationLocked {
                 pill.show("Listening · tap \(Settings.dictationKey.label) to finish", symbol: "mic.fill", animating: true)
             } else if listeningPillTimer?.isValid == false {
@@ -151,7 +321,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch reader.phase {
         case .idle:
             symbol = "waveform"
-            pill.hide()
+            if summarising {
+                pill.show("Summarising…", symbol: "ellipsis", animating: true)
+            } else {
+                pill.hide()
+            }
         case .speaking where reader.preparing:
             symbol = "waveform"
             pill.show("Preparing…", symbol: "ellipsis", animating: true)
@@ -262,6 +436,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             note.isEnabled = false
             menu.addItem(note)
         }
+        let shorten = item("Summarise Long Selections", #selector(toggleSummariseSelections))
+        shorten.state = Settings.summariseSelections ? .on : .off
+        menu.addItem(shorten)
+        if ClaudeHook.claudeCodeFound {
+            let claude = item("Read Claude Code Replies Aloud", #selector(toggleClaude))
+            claude.state = Settings.announceOn ? .on : .off
+            menu.addItem(claude)
+            if Settings.announceOn || Settings.summariseSelections, summarizer.loadState == .loading {
+                let note = NSMenuItem(title: "   Downloading summary model: \(summarizer.downloadedMB) of 2,497 MB", action: nil, keyEquivalent: "")
+                note.isEnabled = false
+                menu.addItem(note)
+            }
+        }
         menu.addItem(item("Setup and Shortcuts…", #selector(openSetup)))
 
         let memory = item("Free Memory When Idle (slower start)", #selector(toggleFreeMemory))
@@ -336,6 +523,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
 }
+
+// Launched as `Oha --announce <source>`: hand the text to the running app and leave.
+if Announce.runHelperIfRequested() { exit(0) }
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared

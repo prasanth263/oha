@@ -9,12 +9,13 @@ Runs entirely on your Mac. No account, no API key, no cost.</p>
 
 ---
 
-Oha is a tiny macOS menu-bar app that does two things, both offline:
+Oha is a tiny macOS menu-bar app that works offline:
 
 - **Read aloud.** Highlight text in any app, tap **right Command**, and a natural voice reads it. Uses the open [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) speech model.
 - **Dictation.** Hold **Option**, speak, release, and your words are typed at the cursor. Uses NVIDIA's open [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) model (English).
+- **Spoken summaries (optional).** Hear the short version of a long selection, or of each reply Claude Code finishes. Uses the open [Qwen3 4B](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507) model.
 
-Both models run locally through Core ML.
+Speech runs through Core ML and summaries through llama.cpp, all on your Mac.
 
 ## Controls
 
@@ -40,6 +41,23 @@ Both models run locally through Core ML.
 Normal shortcuts that use these keys (⌘C, ⌥←) are unaffected: Oha only reacts when the key is pressed on its own, and the microphone stays off for ordinary shortcuts.
 
 A small pill at the top of the screen shows what Oha is doing. The menu-bar icon lets you pick a voice (ten English voices) and a speed, turn dictation off, and open Oha at login.
+
+### Summaries
+
+Both are off by default and share one model, a 2.5 GB download the first time you turn either on.
+
+- **Summarise Long Selections** (menu). Selections over 600 characters are summarised before being read. Shorter ones are read word for word. Above about 14,000 characters only the beginning and end are summarised.
+- **Read Claude Code Replies Aloud** (menu or setup window). When [Claude Code](https://claude.com/claude-code) finishes a reply, Oha says what was done, what failed, and what it needs from you. Only the session you last sent a message to speaks. If any app is using the microphone, Oha waits until it is free.
+
+Turning on the Claude Code option adds one `Stop` hook to `~/.claude/settings.json`, after saving a copy as `settings.json.before-oha`. Turning it off removes the hook.
+
+Summaries come from a small model and can miss or misstate things. Check the original before acting on one.
+
+Other programs can send text too, while the option is on:
+
+```bash
+echo "Build finished" | Oha.app/Contents/MacOS/Oha --announce my-script
+```
 
 ### Changing the keys
 
@@ -85,12 +103,13 @@ cd oha && ./build.sh
 open Oha.app
 ```
 
-On first launch a setup window walks through four steps:
+On first launch a setup window walks through five steps:
 
 1. **Permissions.** Accessibility, so Oha can notice your shortcut keys, read selected text and paste dictated text. Microphone, used only while you hold the dictation key.
 2. **Models.** Downloaded once from Hugging Face: about 770 MB for the reading voice and 450 MB for speech recognition. After that Oha works offline.
 3. **Shortcuts.** Keep the defaults or choose your own keys.
-4. **Try it.** A sentence to read aloud and a box to dictate into.
+4. **Claude Code.** Optionally have its replies read aloud.
+5. **Try it.** A sentence to read aloud and a box to dictate into.
 
 > **Note:** Oha is signed locally without a developer certificate, so macOS forgets the Accessibility permission each time you rebuild or upgrade. Remove Oha from the Accessibility list and add it again afterwards.
 
@@ -109,8 +128,9 @@ Measured on a MacBook Pro with an M4 Pro and 24 GB of memory:
 | Tap to first sound | roughly 0.2–0.3 s |
 | Generation speed | about 40× faster than real time |
 | CPU when idle | 0% |
-| Dictation, release to typed text | about 0.1 s for a few seconds of speech |
-| Memory | about 220–310 MB with reading only, about 560 MB with dictation on as well |
+| Dictation, release to typed text | about 0.5 s for a few seconds of speech |
+| Summary of a 1,000–2,300 character text | about 1.5–3 s |
+| Memory | about 220–310 MB with reading only, about 560 MB with dictation on as well, about 3.9 GB while the summary model is loaded (released after 15 idle minutes) |
 
 You can run the same engine benchmark yourself:
 
@@ -121,7 +141,9 @@ swift run -c release OhaBench
 ## Privacy
 
 - Speech is generated and recognised on your Mac. Neither selected text nor recorded audio is sent anywhere, and audio is not saved.
-- The only network use is the one-time model download.
+- Summaries are written on your Mac. Text handed over by other programs passes through a private folder and is deleted as soon as it is read.
+- To tell which Claude Code session is current, Oha reads the timestamps of your messages in `~/.claude/projects`.
+- The only network use is the one-time download of each model.
 - The microphone is opened only while the dictation key is held.
 - The key listener only checks *whether* another key was pressed together with a shortcut key. It does not record which keys you press.
 - To warn about key clashes, Oha looks at the names of running apps and at which apps have the microphone open. This stays on your Mac.
@@ -141,6 +163,8 @@ swift run -c release OhaBench
 | `Sources/Oha/main.swift` | Menu bar and wiring |
 | `Sources/Oha/HotKey.swift` | Tap, double-tap and hold detection for both keys |
 | `Sources/Oha/Dictation.swift` | Microphone capture, Parakeet transcription, pasting, clash detection |
+| `Sources/Oha/Summarizer.swift` | Summary model download and generation |
+| `Sources/Oha/Announce.swift` | Text from other programs and the Claude Code hook |
 | `Sources/Oha/Setup.swift` | First-run setup window |
 | `Sources/Oha/Settings.swift` | Shortcut choices and known-app warnings |
 | `Sources/Oha/Selection.swift` | Reading the selected text |
@@ -154,6 +178,8 @@ swift run -c release OhaBench
 
 - [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad, Apache-2.0
 - [Parakeet TDT 0.6B v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) by NVIDIA, CC-BY-4.0
+- [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507) by Alibaba's Qwen team, Apache-2.0
+- [llama.cpp](https://github.com/ggml-org/llama.cpp), MIT
 - [FluidAudio](https://github.com/FluidInference/FluidAudio) by Fluid Inference, Apache-2.0
 - Inspired by [Hex](https://github.com/anomalyco/hex), whose press-and-hold dictation set the bar
 

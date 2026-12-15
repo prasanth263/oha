@@ -15,6 +15,11 @@ cp "$BIN/Oha" "$APP/Contents/MacOS/Oha"
 # SwiftPM resource bundles that FluidAudio looks up at runtime.
 find "$BIN" -maxdepth 1 -name '*.bundle' -exec cp -R {} "$APP/Contents/Resources/" \;
 
+# llama.cpp ships as a framework that has to travel inside the app.
+mkdir -p "$APP/Contents/Frameworks"
+cp -R "$BIN/llama.framework" "$APP/Contents/Frameworks/"
+install_name_tool -add_rpath @executable_path/../Frameworks "$APP/Contents/MacOS/Oha" 2>/dev/null || true
+
 cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
@@ -38,5 +43,6 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+codesign --force --sign - "$APP/Contents/Frameworks/llama.framework"
 codesign --force --sign - "$APP"
 echo "Built $APP"

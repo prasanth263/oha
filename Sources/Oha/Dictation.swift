@@ -96,12 +96,21 @@ final class Dictation {
         phase = .transcribing
         onChange?()
         let finishedAt = CACurrentMediaTime()
-        recorder.stop { [weak self] samples, sampleRate in
-            Task { @MainActor in
-                await self?.transcribe(samples, sampleRate: sampleRate, finishedAt: finishedAt)
+        // Keep the microphone open a moment longer. People let go of the key while
+        // the last word is still leaving their mouth, and the audio system hands
+        // sound over in chunks that arrive a little late.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.tail) { [weak self] in
+            guard let self else { return }
+            self.recorder.stop { [weak self] samples, sampleRate in
+                Task { @MainActor in
+                    await self?.transcribe(samples, sampleRate: sampleRate, finishedAt: finishedAt)
+                }
             }
         }
     }
+
+    /// How long recording continues after the key is released.
+    private static let tail = 0.35
 
     private func transcribe(_ samples: [Float], sampleRate: Double, finishedAt: Double) async {
         defer {
@@ -115,7 +124,10 @@ final class Dictation {
         }
         do {
             let asr = try await loadedAsr()
-            let audio = try AudioConverter(sampleRate: 16_000).resample(samples, from: sampleRate)
+            var audio = try AudioConverter(sampleRate: 16_000).resample(samples, from: sampleRate)
+            // The recogniser drops the final word when the audio stops dead,
+            // so give it a stretch of silence to finish on.
+            audio.append(contentsOf: [Float](repeating: 0, count: 12_800))
             var state = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
             let result = try await asr.transcribe(audio, decoderState: &state)
             let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)

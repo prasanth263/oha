@@ -58,6 +58,18 @@ enum Settings {
         get { !defaults.bool(forKey: "dictationOff") }
         set { defaults.set(!newValue, forKey: "dictationOff") }
     }
+    /// Speak a short summary when another program hands Oha a finished reply.
+    static var announceOn: Bool {
+        get { defaults.bool(forKey: "announceOn") }
+        set { defaults.set(newValue, forKey: "announceOn") }
+    }
+    /// Read a summary instead of the full text when a selection is long.
+    static var summariseSelections: Bool {
+        get { defaults.bool(forKey: "summariseSelections") }
+        set { defaults.set(newValue, forKey: "summariseSelections") }
+    }
+    /// Selections longer than this many characters (about 40 seconds of speech) are summarised.
+    static let longSelection = 600
     static var setupDone: Bool {
         get { defaults.bool(forKey: "setupDone") }
         set { defaults.set(newValue, forKey: "setupDone") }
