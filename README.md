@@ -75,7 +75,7 @@ This cannot catch an app that keeps the microphone open all the time, or one tha
 
 - An Apple Silicon Mac
 - macOS 15 or later
-- A recent Xcode to build (built and tested with Xcode 26.3, Swift 6.2)
+- Apple's Command Line Tools 16 or later to build, or Xcode 16 or later (tested with Command Line Tools 16.2 and Xcode 26.3)
 
 ## Install
 
@@ -89,7 +89,7 @@ brew install prasanth263/tap/oha
 oha
 ```
 
-Homebrew builds Oha from source, which takes a couple of minutes and needs Xcode.
+Homebrew builds Oha from source, which takes a couple of minutes. It needs Apple's Command Line Tools, not the full Xcode.
 
 Or build it yourself:
 
@@ -114,6 +114,18 @@ On first launch a setup window walks through five steps:
 5. **Try it.** A sentence to read aloud and a box to dictate into.
 
 > **Note:** Oha is signed locally without a developer certificate, so macOS forgets the Accessibility permission each time you rebuild or upgrade. Remove Oha from the Accessibility list and add it again afterwards.
+
+### If the build fails
+
+Errors that mention `swiftLanguageMode`, `'v15'` or `redefinition of module 'SwiftBridging'` come from files that older versions of the Command Line Tools left behind. Remove the tools and install them again:
+
+```bash
+sudo rm -rf /Library/Developer/CommandLineTools
+```
+
+```bash
+xcode-select --install
+```
 
 ## How it stays light
 
